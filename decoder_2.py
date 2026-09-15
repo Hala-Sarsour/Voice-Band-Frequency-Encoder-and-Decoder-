@@ -58,8 +58,8 @@ def decode_segment(segment):
     ch=next((k for k, v in ENCODING.items() if v == freqs),None)
     if ch is None:
         return '?'
-    lowercase_e=rms(sosfiltfilt(bandpass(50,150,FS,order),segment))
-    uppercase_e=rms(sosfiltfilt(bandpass(150,250,FS,order),segment))
+    lowercase_e=rms(sosfiltfilt(bandpass(60,140,FS,order),segment))
+    uppercase_e=rms(sosfiltfilt(bandpass(160,240,FS,order),segment))
     if lowercase_e>uppercase_e:
         return ch.lower()
     else:
