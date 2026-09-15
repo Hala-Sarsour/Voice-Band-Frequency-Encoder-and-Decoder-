@@ -15,7 +15,7 @@ def highpass(wc, fs, order=5):
 def rms(value):
     return np.sqrt(np.mean(value**2))
 
-def decode(segment):
+def decode_segment(segment):
     BW=50
     order=8
     lows=[400,600,1000]
@@ -45,7 +45,7 @@ def decode(segment):
         wc1=highs[j]-BW/2
         wc2 = min(highs[j] + BW/2, FS/2 - 1)
         if highs[j] == 4000:
-            sos = highpass(3800, FS, order)
+            sos = highpass(3900, FS, order)
         else:
             sos = bandpass(wc1,wc2,FS,order)
         e = rms(sosfiltfilt(sos, segment))
@@ -64,14 +64,8 @@ def decode(segment):
         return ch.lower()
     else:
         return ch.upper()
-
-if __name__=="__main__":
-    fs=8000
-    file=input("enter file name:")
+def decode(file):
     rate, data=wavfile.read(file)
-    lows=[400,600,1000]
-    mids=[800,1200,2000]
-    highs=[1600,2400,4000]
     if data.ndim > 1:
         data = data[:, 0]
     data = data.astype(np.float64) / 32767.0
@@ -79,7 +73,11 @@ if __name__=="__main__":
     result=[]
     for i in range(no_of_seg):
         seg = data[i*N_SAMPLES : (i+1)*N_SAMPLES]
-        result.append(decode(seg))
+        result.append(decode_segment(seg))
     string=''.join(result)
+    return string
+if __name__=="__main__":
+    file=input("enter file name:")
+    string=decode(file)
     print(string)
         
