@@ -7,21 +7,19 @@ from config import (
     LOWER_TONE, UPPER_TONE,
     LETTER_FREQS, CASE_FREQS,
 )
-
-
 ALL_CANDIDATE_FREQS = sorted(set(LETTER_FREQS) | set(CASE_FREQS))
 
 
 def read_wav_mono(path):
-    """Read a WAV file, return (sample_rate, mono float32 in [-1,1])."""
     fs, data = read(path)
     if data.ndim > 1:
-        data = data.mean(axis=1)         
-
+        data = data.mean(axis=1)
     if np.issubdtype(data.dtype, np.integer):
-        data = data.astype(np.float64) / np.iinfo(data.dtype).max
+        info = np.iinfo(data.dtype)
+        data = data.astype(np.float64) / max(abs(info.min), info.max)
     else:
         data = data.astype(np.float64)
+
     return fs, data
 
 
@@ -29,91 +27,213 @@ def split_into_segments(signal, fs, duration=DURATION):
 
     seg_len = int(round(fs * duration))
     n_segs = len(signal) // seg_len
-    return [signal[i * seg_len:(i + 1) * seg_len] for i in range(n_segs)], seg_len
+
+    segments = []
+
+    for i in range(n_segs):
+        start = i * seg_len
+        end = (i + 1) * seg_len
+        segments.append(signal[start:end])
+
+    return segments, seg_len
 
 
-def detect_tones(segment, fs, candidate_freqs, n_peaks=4):
+def get_frequency_strengths(segment, fs, candidate_freqs):
+    segment = segment - np.mean(segment)
+    windowed = segment * np.hanning(len(segment))
+    N = len(windowed)
+    spectrum = np.fft.rfft(windowed)
+    magnitudes = np.abs(spectrum)
+    fft_freqs = np.fft.rfftfreq(N, d=1.0 / fs)
 
-    seg = segment * np.hanning(len(segment))     
-    N = len(seg)
-    spectrum = np.fft.rfft(seg)
-    freqs = np.fft.rfftfreq(N, d=1.0 / fs)
-    mags = np.abs(spectrum)
+    strengths = {}
+
+    for target_freq in candidate_freqs:
+        center_index = int(np.argmin(np.abs(fft_freqs - target_freq)))
+        bandwidth_hz = 25
+
+        low_freq = target_freq - bandwidth_hz
+        high_freq = target_freq + bandwidth_hz
+
+        indices = np.where(
+            (fft_freqs >= low_freq) &
+            (fft_freqs <= high_freq)
+        )[0]
+
+        if len(indices) == 0:
+            strengths[target_freq] = 0.0
+        else:
+            strengths[target_freq] = np.max(magnitudes[indices])
+
+    return strengths
 
 
-    detected = []
-    for f in candidate_freqs:
-        idx = int(round(f * N / fs))
-        lo = max(0, idx - 1)
-        hi = min(len(mags), idx + 2)
-        peak = np.max(mags[lo:hi]) if hi > lo else 0.0
-        detected.append((f, peak))
+def normalize_strengths(strengths):
+    if not strengths:
+        return {}
+
+    maximum = max(strengths.values())
+
+    if maximum <= 0:
+        return {f: 0.0 for f in strengths}
+
+    return {
+        f: value / maximum
+        for f, value in strengths.items()
+    }
 
 
-    detected.sort(key=lambda x: x[1], reverse=True)
-    return detected[:n_peaks]
+def score_character(character, strengths):
+
+    if character == ' ':
+        expected = tuple(sorted(ENCODING[' ']))
+
+    else:
+        upper = character.upper()
+
+        if upper not in ENCODING:
+            return -np.inf
+        if character.isupper():
+            case_tone = UPPER_TONE
+        else:
+            case_tone = LOWER_TONE
+
+        expected = (case_tone,) + tuple(ENCODING[upper])
+    expected = tuple(sorted(set(expected)))
+    expected_set = set(expected)
+    score = 0.0
+    for frequency in expected:
+        score += strengths.get(frequency, 0.0)
+    for frequency, strength in strengths.items():
+        if frequency not in expected_set:
+            score -= 0.35 * strength
+
+    return score
 
 
 def decode_segment(segment, fs):
+    strengths = get_frequency_strengths(
+        segment,
+        fs,
+        ALL_CANDIDATE_FREQS
+    )
+    strengths = normalize_strengths(strengths)
+    space_freqs = tuple(sorted(ENCODING[' ']))
 
-    top = detect_tones(segment, fs, ALL_CANDIDATE_FREQS, n_peaks=4)
-    freqs = sorted(f for f, _ in top)
+    space_score = 0.0
 
-    has_case_tone = any(f in (LOWER_TONE, UPPER_TONE) for f in freqs)
+    for frequency in space_freqs:
+        space_score += strengths.get(frequency, 0.0)
+    if LOWER_TONE in strengths:
+        space_score -= 0.5 * strengths[LOWER_TONE]
 
-    if not has_case_tone:
-        if len(freqs) == 3:
+    if UPPER_TONE in strengths:
+        space_score -= 0.5 * strengths[UPPER_TONE]
+    best_character = '?'
+    best_score = -np.inf
+
+    for letter in ENCODING:
+        if letter == ' ':
+            continue
+
+        lowercase_char = letter.lower()
+        uppercase_char = letter.upper()
+        lower_score = score_character(
+            lowercase_char,
+            strengths
+        )
+
+        if lower_score > best_score:
+            best_score = lower_score
+            best_character = lowercase_char
+        upper_score = score_character(
+            uppercase_char,
+            strengths
+        )
+        if upper_score > best_score:
+            best_score = upper_score
+            best_character = uppercase_char
+    if space_score > best_score:
+        space_strengths = [
+            strengths.get(f, 0.0)
+            for f in space_freqs
+        ]
+        if min(space_strengths) >= 0.25:
             return ' '
+    strongest = max(strengths.values()) if strengths else 0.0
+    if strongest < 0.05:
         return '?'
 
+    return best_character
 
-    case_tone = LOWER_TONE if LOWER_TONE in freqs else UPPER_TONE
-    other_tones = tuple(sorted(f for f in freqs if f != case_tone))
-    letter = INVERSE.get(other_tones, '?')
 
-    if letter == '?':
-        return '?'
-    if letter == ' ':
-        return ' '
-
-    return letter.upper() if case_tone == UPPER_TONE else letter.lower()
 def decode_wav(path, verbose=False):
 
     fs, signal = read_wav_mono(path)
 
     if fs != FS:
-        print(f"[warn] WAV sample rate {fs} != config FS {FS}. "
-              f"Decoding with actual WAV rate {fs}.")
-
-    segments, seg_len = split_into_segments(signal, fs)
-
+        print(
+            f" WAV sample rate {fs} != config FS {FS}. "
+            f"Decoding with actual WAV rate {fs}."
+        )
+    segments, seg_len = split_into_segments(
+        signal,
+        fs,
+        DURATION
+    )
     decoded_chars = []
-    for i, seg in enumerate(segments):
-        ch = decode_segment(seg, fs)
-        decoded_chars.append(ch)
+    for i, segment in enumerate(segments):
+        character = decode_segment(
+            segment,
+            fs
+        )
+        decoded_chars.append(character)
         if verbose:
-            top = detect_tones(seg, fs, ALL_CANDIDATE_FREQS, n_peaks=4)
-            top_f = [f for f, _ in top]
-            print(f"  seg {i:02d}: top freqs = {top_f} -> '{ch}'")
+            strengths = get_frequency_strengths(
+                segment,
+                fs,
+                ALL_CANDIDATE_FREQS
+            )
+            strengths = normalize_strengths(strengths)
+            ranked = sorted(
+                strengths.items(),
+                key=lambda x: x[1],
+                reverse=True
+            )
+
+            top_frequencies = [
+                f for f, strength in ranked[:4]
+            ]
+
 
     return ''.join(decoded_chars)
 
 
-
 def accuracy(original, decoded):
-
-    n = min(len(original), len(decoded))
-    if n == 0:
+    if len(original) == 0:
         return 0.0
-    correct = sum(1 for a, b in zip(original[:n], decoded[:n]) if a == b)
-    return correct / len(original)
 
+    correct = 0
+    common_length = min(
+        len(original),
+        len(decoded)
+    )
+    for i in range(common_length):
+        if original[i] == decoded[i]:
+            correct += 1
+
+    return correct / len(original)
 
 
 def main():
     path = input("Enter the .wav file path: ").strip()
-    text = decode_wav(path, verbose=True)
-    print(f"\nDecoded string: '{text}'")
+
+    decoded_text = decode_wav(
+        path,
+        verbose=True
+    )
+
+    print(f"\nDecoded string: '{decoded_text}'")
 
 
 if __name__ == "__main__":
